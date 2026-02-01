@@ -1,0 +1,93 @@
+# =============================================================================
+# PROMETHEUS AGENT DEPLOYMENT
+# =============================================================================
+# Includes prometheus-agent and prometheus-mcp-server as sidecar
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus-agent
+  namespace: observability-agents
+  labels:
+    app: prometheus-agent
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: prometheus-agent
+  template:
+    metadata:
+      labels:
+        app: prometheus-agent
+    spec:
+      containers:
+        # Main Prometheus Agent
+        - name: prometheus-agent
+          image: obsagentsacr4798.azurecr.io/prometheus-agent:latest
+          ports:
+            - containerPort: 8002
+          env:
+            - name: PROMETHEUS_MCP_URL
+              value: "http://localhost:3100"
+          envFrom:
+            - configMapRef:
+                name: agent-config
+            - secretRef:
+                name: agent-secrets
+          resources:
+            requests:
+              memory: "256Mi"
+              cpu: "100m"
+            limits:
+              memory: "512Mi"
+              cpu: "500m"
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8002
+            initialDelaySeconds: 15
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8002
+            initialDelaySeconds: 10
+            periodSeconds: 10
+
+        # Prometheus MCP Server (Sidecar) - Public image
+        - name: prometheus-mcp-server
+          image: ghcr.io/pab1it0/prometheus-mcp-server:latest
+          ports:
+            - containerPort: 3100
+          env:
+            - name: PROMETHEUS_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: agent-config
+                  key: PROMETHEUS_URL
+            - name: PROMETHEUS_MCP_SERVER_TRANSPORT
+              value: "sse"
+            - name: PROMETHEUS_MCP_BIND_HOST
+              value: "0.0.0.0"
+            - name: PROMETHEUS_MCP_BIND_PORT
+              value: "3100"
+          resources:
+            requests:
+              memory: "128Mi"
+              cpu: "50m"
+            limits:
+              memory: "256Mi"
+              cpu: "200m"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus-agent-svc
+  namespace: observability-agents
+spec:
+  selector:
+    app: prometheus-agent
+  ports:
+    - port: 8002
+      targetPort: 8002
+  type: ClusterIP

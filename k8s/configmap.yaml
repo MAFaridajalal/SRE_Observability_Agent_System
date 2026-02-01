@@ -1,0 +1,31 @@
+# =============================================================================
+# CONFIGMAP - External URLs Configuration
+# =============================================================================
+# Update PROMETHEUS_URL and GRAFANA_URL to point to your monitoring servers
+# =============================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agent-config
+  namespace: observability-agents
+data:
+  # ---------------------------------------------------------------------------
+  # EXTERNAL MONITORING INFRASTRUCTURE
+  # ---------------------------------------------------------------------------
+  # Update these URLs to point to your Prometheus and Grafana servers
+  PROMETHEUS_URL: "http://20.81.4.147:9090"
+  GRAFANA_URL: "http://52.224.191.183:3000"
+
+  # ---------------------------------------------------------------------------
+  # INTERNAL SERVICE URLS (K8s cluster networking)
+  # ---------------------------------------------------------------------------
+  # These use K8s service DNS - only change if you rename services
+  PROMETHEUS_AGENT_URL: "http://prometheus-agent-svc:8002"
+  GRAFANA_AGENT_URL: "http://grafana-agent-svc:8001"
+  KUBERNETES_AGENT_URL: "http://kubernetes-agent-svc:8003"
+  LOKI_AGENT_URL: "http://loki-agent-svc:8004"
+  POSTGRES_AGENT_URL: "http://postgres-agent-svc:8005"
+  ORCHESTRATOR_URL: "http://orchestrator-svc:8000"
+
+  # Loki internal URL (for Loki MCP server)
+  LOKI_URL: "http://loki-svc:3100"

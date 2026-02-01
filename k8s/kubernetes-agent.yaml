@@ -1,0 +1,139 @@
+# =============================================================================
+# KUBERNETES AGENT DEPLOYMENT
+# =============================================================================
+# Includes kubernetes-agent and kubernetes-mcp-server as sidecar
+# with RBAC for cluster read access
+# =============================================================================
+
+# ServiceAccount for Kubernetes access
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kubernetes-agent-sa
+  namespace: observability-agents
+---
+# ClusterRole with read-only access to cluster resources
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kubernetes-agent-reader
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "pods/log", "services", "nodes", "namespaces", "events", "configmaps", "persistentvolumeclaims"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "replicasets", "statefulsets", "daemonsets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["batch"]
+    resources: ["jobs", "cronjobs"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses", "networkpolicies"]
+    verbs: ["get", "list", "watch"]
+---
+# Bind the ClusterRole to the ServiceAccount
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kubernetes-agent-reader-binding
+subjects:
+  - kind: ServiceAccount
+    name: kubernetes-agent-sa
+    namespace: observability-agents
+roleRef:
+  kind: ClusterRole
+  name: kubernetes-agent-reader
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kubernetes-agent
+  namespace: observability-agents
+  labels:
+    app: kubernetes-agent
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kubernetes-agent
+  template:
+    metadata:
+      labels:
+        app: kubernetes-agent
+    spec:
+      serviceAccountName: kubernetes-agent-sa
+      containers:
+        # Main Kubernetes Agent
+        - name: kubernetes-agent
+          image: obsagentsacr4798.azurecr.io/kubernetes-agent:latest
+          ports:
+            - containerPort: 8003
+          env:
+            - name: KUBERNETES_MCP_URL
+              value: "http://localhost:3102"
+          envFrom:
+            - configMapRef:
+                name: agent-config
+            - secretRef:
+                name: agent-secrets
+          resources:
+            requests:
+              memory: "256Mi"
+              cpu: "100m"
+            limits:
+              memory: "512Mi"
+              cpu: "500m"
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8003
+            initialDelaySeconds: 15
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8003
+            initialDelaySeconds: 10
+            periodSeconds: 10
+
+        # Custom Kubernetes MCP Server (Sidecar) - properly handles in-cluster config
+        - name: kubernetes-mcp-server
+          image: obsagentsacr4798.azurecr.io/kubernetes-mcp-server:latest
+          ports:
+            - containerPort: 3102
+          env:
+            - name: PORT
+              value: "3102"
+          resources:
+            requests:
+              memory: "128Mi"
+              cpu: "50m"
+            limits:
+              memory: "256Mi"
+              cpu: "200m"
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 3102
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 3102
+            initialDelaySeconds: 5
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kubernetes-agent-svc
+  namespace: observability-agents
+spec:
+  selector:
+    app: kubernetes-agent
+  ports:
+    - port: 8003
+      targetPort: 8003
+  type: ClusterIP

@@ -1,0 +1,277 @@
+# =============================================================================
+# OBSERVABILITY AGENT SYSTEM - DOCKER COMPOSE
+# =============================================================================
+# Architecture:
+#   Frontend -> Orchestrator -> Prometheus Agent -> Prometheus MCP -> Prometheus API
+#                            -> Grafana Agent -> Grafana MCP -> Grafana API
+#                            -> Kubernetes Agent -> Kubernetes MCP -> Kubernetes API
+#                            -> Loki Agent -> Loki MCP -> Loki -> Logs
+#                            -> Postgres Agent -> Postgres MCP -> PostgreSQL DB
+#
+# All URLs are configurable via .env file
+# =============================================================================
+
+version: '3.8'
+
+services:
+  # ===========================================================================
+  # MCP SERVERS (Backend - communicate with external monitoring infrastructure)
+  # ===========================================================================
+
+  # Log Aggregation Backend
+  loki:
+    image: grafana/loki:latest
+    container_name: loki
+    ports:
+      - "3100:3100"
+    command: -config.file=/etc/loki/loki-config.yaml
+    volumes:
+      - ./config/loki-config.yaml:/etc/loki/loki-config.yaml
+      - loki-data:/loki
+    networks:
+      - agent-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:3100/ready || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Log Collector (sends container logs to Loki)
+  promtail:
+    image: grafana/promtail:latest
+    container_name: promtail
+    volumes:
+      - ./config/promtail-config.yaml:/etc/promtail/promtail-config.yaml
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+    command: -config.file=/etc/promtail/promtail-config.yaml
+    networks:
+      - agent-network
+    depends_on:
+      - loki
+    restart: unless-stopped
+
+  prometheus-mcp:
+    image: ghcr.io/pab1it0/prometheus-mcp-server:latest
+    container_name: prometheus-mcp
+    ports:
+      - "3110:3100"
+    environment:
+      # External Prometheus server URL (configured in .env)
+      - PROMETHEUS_URL=${PROMETHEUS_URL}
+      # Transport configuration for SSE mode
+      - PROMETHEUS_MCP_SERVER_TRANSPORT=sse
+      - PROMETHEUS_MCP_BIND_HOST=0.0.0.0
+      - PROMETHEUS_MCP_BIND_PORT=3100
+    networks:
+      - agent-network
+    restart: unless-stopped
+
+  grafana-mcp:
+    image: mcp/grafana:latest
+    container_name: grafana-mcp
+    ports:
+      - "3101:3101"
+    environment:
+      # External Grafana server URL and API key (configured in .env)
+      - GRAFANA_URL=${GRAFANA_URL}
+      - GRAFANA_API_KEY=${GRAFANA_API_KEY:-}
+    command: ["-address", "0.0.0.0:3101"]
+    networks:
+      - agent-network
+    restart: unless-stopped
+
+  kubernetes-mcp:
+    build:
+      context: ./mcp-servers/kubernetes-mcp
+      dockerfile: Dockerfile
+    container_name: kubernetes-mcp
+    ports:
+      - "3102:3102"
+    environment:
+      - PORT=3102
+    volumes:
+      # Mount your local kubeconfig file to connect to your Kubernetes cluster
+      # Update this path if your kubeconfig is in a different location
+      - ${KUBECONFIG_PATH:-~/.kube/config}:/root/.kube/config:ro
+    networks:
+      - agent-network
+    restart: unless-stopped
+
+  loki-mcp:
+    build:
+      context: ./mcp-servers/loki-mcp
+      dockerfile: Dockerfile
+    container_name: loki-mcp
+    ports:
+      - "3103:3103"
+    environment:
+      # Use external Loki if LOKI_URL is set in .env, otherwise use local container
+      - LOKI_URL=${LOKI_URL:-http://loki:3100}
+      - PORT=3103
+    depends_on:
+      - loki
+    networks:
+      - agent-network
+    restart: unless-stopped
+
+  postgres-mcp:
+    image: crystaldba/postgres-mcp:latest
+    container_name: postgres-mcp
+    ports:
+      - "3104:3104"
+    environment:
+      - DATABASE_URI=${POSTGRES_CONNECTION_STRING}
+      - POSTGRES_HOST=${POSTGRES_HOST}
+      - POSTGRES_PORT=${POSTGRES_PORT}
+      - POSTGRES_USER=${POSTGRES_USER}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - POSTGRES_DATABASE=${POSTGRES_DATABASE}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        postgres-mcp --transport=sse --sse-port=3104 --sse-host=0.0.0.0 --access-mode=restricted \
+        "postgresql://$${POSTGRES_USER}:$${POSTGRES_PASSWORD}@$${POSTGRES_HOST}:$${POSTGRES_PORT}/$${POSTGRES_DATABASE}?sslmode=require"
+    networks:
+      - agent-network
+    restart: unless-stopped
+
+  # ===========================================================================
+  # AGENTS (AI-powered - use MCP servers to access monitoring data)
+  # ===========================================================================
+
+  prometheus-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile.prometheus-agent
+    container_name: prometheus-agent
+    ports:
+      - "8002:8002"
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - PROMETHEUS_MCP_URL=http://prometheus-mcp:3100
+    depends_on:
+      - prometheus-mcp
+    networks:
+      - agent-network
+    restart: unless-stopped
+
+  grafana-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile.grafana-agent
+    container_name: grafana-agent
+    ports:
+      - "8001:8001"
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - GRAFANA_MCP_URL=http://grafana-mcp:3101
+      - GRAFANA_URL=${GRAFANA_URL}
+    depends_on:
+      - grafana-mcp
+    networks:
+      - agent-network
+    restart: unless-stopped
+
+  kubernetes-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile.kubernetes-agent
+    container_name: kubernetes-agent
+    ports:
+      - "8003:8003"
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - KUBERNETES_MCP_URL=http://kubernetes-mcp:3102
+    depends_on:
+      - kubernetes-mcp
+    networks:
+      - agent-network
+    restart: unless-stopped
+
+  loki-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile.loki-agent
+    container_name: loki-agent
+    ports:
+      - "8004:8004"
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - LOKI_MCP_URL=http://loki-mcp:3103
+    depends_on:
+      - loki-mcp
+    networks:
+      - agent-network
+    restart: unless-stopped
+
+  postgres-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile.postgres-agent
+    container_name: postgres-agent
+    ports:
+      - "8005:8005"
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - POSTGRES_MCP_URL=http://postgres-mcp:3104
+    depends_on:
+      - postgres-mcp
+    networks:
+      - agent-network
+    restart: unless-stopped
+
+  # ===========================================================================
+  # ORCHESTRATOR (Routes requests to appropriate agents)
+  # ===========================================================================
+
+  orchestrator:
+    build:
+      context: .
+      dockerfile: Dockerfile.orchestrator
+    container_name: orchestrator
+    ports:
+      - "8000:8000"
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - GRAFANA_AGENT_URL=http://grafana-agent:8001
+      - PROMETHEUS_AGENT_URL=http://prometheus-agent:8002
+      - KUBERNETES_AGENT_URL=http://kubernetes-agent:8003
+      - LOKI_AGENT_URL=http://loki-agent:8004
+      - POSTGRES_AGENT_URL=http://postgres-agent:8005
+    depends_on:
+      - grafana-agent
+      - prometheus-agent
+      - kubernetes-agent
+      - loki-agent
+      - postgres-agent
+    networks:
+      - agent-network
+    restart: unless-stopped
+
+  # ===========================================================================
+  # FRONTEND (Web UI)
+  # ===========================================================================
+
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+    container_name: frontend
+    ports:
+      - "3001:3001"
+    environment:
+      - ORCHESTRATOR_URL=http://orchestrator:8000
+    depends_on:
+      - orchestrator
+    networks:
+      - agent-network
+    restart: unless-stopped
+
+networks:
+  agent-network:
+    driver: bridge
+
+volumes:
+  loki-data:
